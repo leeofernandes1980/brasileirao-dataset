@@ -9,8 +9,8 @@ Endpoints:
     /event/{id}/incidents                                 → gols/cartões
 
   RapidAPI "SportAPI" (sportapi7.p.rapidapi.com) — espelho 1:1 da API pública
-  acima (mesmos paths, mesmo JSON), usado como fallback só quando a API
-  pública bloqueia com 403 persistente (IP do runner "queimado"). Plano
+  acima (mesmos paths, mesmo JSON), usado como fallback quando a API
+  pública mantém um bloqueio HTTP 403/429 ou tem uma falha de conexão. Plano
   gratuito é limitado a 50 requisições/MÊS (bem mais escasso que a API
   pública), então o fallback só é usado para o essencial — rodadas/placares
   (`get_rounds`/`get_matches`) — e nunca para estatísticas/escalações, e
@@ -102,8 +102,8 @@ def _get_via_rapidapi(path: str) -> dict:
 def _get_public(path: str) -> dict:
     """Chama api.sofascore.com (API pública) com cache. Retorna {} em 404.
 
-    Em bloqueio 403 persistente, tenta o fallback RapidAPI (se habilitado e
-    o path for elegível — ver `_rapidapi_fallback_allowed`) antes de desistir.
+    Em bloqueio persistente ou falha de conexão, tenta o fallback RapidAPI
+    se habilitado e o path for elegível.
     """
     slug = path.strip("/").replace("/", "_").replace("{", "").replace("}", "")
     cache = _cache_path("pub", slug)
@@ -130,25 +130,33 @@ def _get_public(path: str) -> dict:
                 log.warning("Fallback RapidAPI também falhou em %s: %s", path, exc)
         return {}
 
-    r = requests.get(url, headers=_HDR_PUBLIC, timeout=30)
-
-    if r.status_code == 404:
-        log.debug("404 (sem dados): %s", path)
-        return {}
-
-    if r.status_code in (429, 403):
-        if _consecutive_blocks >= _MAX_CONSECUTIVE_BLOCKS:
-            log.warning("%d em %s — IP provavelmente bloqueado, pulando sem retry", r.status_code, path)
-            return _fallback_or_empty()
-
-        wait = 30 if r.status_code == 429 else 15
-        log.warning("%d em %s — aguardando %ds e tentando novamente...", r.status_code, path, wait)
-        time.sleep(wait)
+    try:
         r = requests.get(url, headers=_HDR_PUBLIC, timeout=30)
-        if r.status_code in (403, 404, 429):
-            _consecutive_blocks += 1
-            log.warning("%d persistente — ignorando %s (rodada indisponível ou bloqueada)", r.status_code, path)
-            return _fallback_or_empty()
+
+        if r.status_code == 404:
+            log.debug("404 (sem dados): %s", path)
+            return {}
+
+        if r.status_code in (429, 403):
+            if _consecutive_blocks >= _MAX_CONSECUTIVE_BLOCKS:
+                log.warning("%d em %s — IP provavelmente bloqueado, pulando sem retry", r.status_code, path)
+                return _fallback_or_empty()
+
+            wait = 30 if r.status_code == 429 else 15
+            log.warning("%d em %s — aguardando %ds e tentando novamente...", r.status_code, path, wait)
+            time.sleep(wait)
+            r = requests.get(url, headers=_HDR_PUBLIC, timeout=30)
+            if r.status_code in (403, 404, 429):
+                _consecutive_blocks += 1
+                log.warning("%d persistente — ignorando %s (rodada indisponível ou bloqueada)", r.status_code, path)
+                return _fallback_or_empty()
+    except (requests.ConnectionError, requests.Timeout) as exc:
+        log.warning("Falha de conexão com Sofascore em %s (%s)", path, type(exc).__name__)
+        data = _fallback_or_empty()
+        if data:
+            log.warning("%s recuperado via SportAPI", path)
+            return data
+        raise
 
     _consecutive_blocks = 0
     r.raise_for_status()

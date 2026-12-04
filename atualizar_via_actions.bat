@@ -13,7 +13,7 @@ echo o proximo agendamento de 12h. O Vercel redeploya sozinho assim
 echo que o push cair no main.
 echo.
 echo Dispara com o fallback RapidAPI (SportAPI) ligado: se o Sofascore
-echo bloquear (403) o IP deste runner, tenta pegar rodada/placar por esse
+echo bloquear o IP ou encerrar a conexao, tenta pegar rodada/placar por esse
 echo caminho alternativo. So gasta cota (50 req gratis/mes) quando o
 echo Sofascore direto realmente falhar - disparo manual e esporadico, entao
 echo cabe tranquilo. O cron automatico de 12h continua SEM esse fallback,
