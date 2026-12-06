@@ -13,7 +13,7 @@ Dataset completo do Campeonato Brasileiro Série A de 2003 a 2026, com data lake
 | **`dashboard/`** | Dashboard Next.js 16 com DuckDB-WASM no browser |
 
 **Cobertura:** 2003–2026 · Série A · 9.500+ partidas  
-**Fontes:** Dataset original de Adão Duque (2003–2023) + API pública do Sofascore, gratuita (2024–2026)
+**Fontes:** Dataset original de Adão Duque (2003–2023) + API pública do Sofascore (2024–2026)
 
 ---
 
@@ -167,9 +167,28 @@ cd datalake/pipelines
 python run_all.py --skip-api
 ```
 
+### Validando Silver e Gold
+
+A validação é somente leitura: ela confere arquivos e schemas, chaves de
+partidas, datas, temporadas, rodadas, placares, referências de gols/cartões e
+nomes de clubes sem regravar os Parquets. O relatório diferencia erros
+bloqueantes de avisos legados documentados.
+
+```bash
+python datalake/pipelines/validate_data.py \
+  --report datalake/reports/validation-report.json
+```
+
+O comando retorna `1` quando encontra erros e `0` para sucesso ou apenas
+avisos. Use `--strict-warnings` quando quiser tratar avisos como falha. Aliases
+oficiais ficam em `datalake/config/club_aliases.json`; exceções esperadas e
+justificadas ficam em `datalake/config/validation_rules.json`.
+
 ### Atualização de Rodada (temporada 2026 em andamento)
 
-O fluxo atual usa `ingest_sofascore.py`, que consome a **API pública gratuita do Sofascore** — sem chave, sem cota, sem custo.
+O fluxo atual usa a API pública do Sofascore pelo script
+`ingest_sofascore.py`. A API pública dispensa chave no fluxo padrão e pode
+retornar bloqueios HTTP 403 e 429.
 
 ```bash
 cd datalake/pipelines
@@ -181,33 +200,68 @@ python ingest_sofascore.py --seasons 2026
 # Só uma rodada específica
 python ingest_sofascore.py --seasons 2026 --round 19
 
+# Só o calendário e os placares
+python ingest_sofascore.py --seasons 2026 --round 19 --fixtures-only
+
 # Depois, reconstrua a camada Gold e exporte para o dashboard
 python build_gold.py
 cd ../../dashboard/scripts && python export_data.py
 ```
 
-No Windows, `atualizar_rodada.bat` (raiz do projeto) faz tudo isso em sequência, incluindo a carga no MySQL local.
+Uma rodada específica sem partidas ou uma falha HTTP que persista após a
+tentativa de recuperação encerra o comando com código `1`. No Windows,
+`atualizar_rodada.bat` executa a ingestão completa uma vez, reconstrói Gold,
+exporta para o dashboard e tenta carregar o MySQL local.
 
 #### Atualização automática (GitHub Actions)
 
-O workflow [`.github/workflows/atualizar-rodada.yml`](.github/workflows/atualizar-rodada.yml) roda esse mesmo fluxo na nuvem a cada 3 horas e publica direto no site (commit + push para `main`, o que dispara o deploy no Vercel). Também pode ser disparado manualmente pelo terminal, com o [GitHub CLI](https://cli.github.com/):
+O workflow [`.github/workflows/atualizar-rodada.yml`](.github/workflows/atualizar-rodada.yml) roda a cada 12 horas. O runner próprio Windows executa testes, busca as rodadas pendentes e valida Silver e Gold. Quando Silver muda, o workflow reconstrói Gold, valida o resultado, exporta para o dashboard e transfere apenas o patch de dados para um job de publicação hospedado pelo GitHub. Quando Silver permanece igual, a validação roda sobre as tabelas existentes.
+
+O runner Windows requer Git Bash, Python 3.12 e GitHub Actions Runner 2.327.1 ou superior para executar as ações com Node.js 24. O upload do patch também depende de acesso ao serviço de artefatos do GitHub. [Requisitos do actions/checkout](https://github.com/actions/checkout/blob/v6.0.2/README.md#checkout-v5)
 
 ```bash
 # Verifica todas as rodadas e atualiza o que houver de novo
-gh workflow run "Atualizar Rodada Brasileirão"
+gh workflow run "Atualizar Rodada Brasileirão" --ref main
 
 # Atualiza só uma rodada específica
-gh workflow run "Atualizar Rodada Brasileirão" -f rodada=19
+gh workflow run "Atualizar Rodada Brasileirão" --ref main -f rodada=19
 
 # Acompanhar a execução mais recente até o fim
 gh run watch $(gh run list --workflow="Atualizar Rodada Brasileirão" --limit 1 --json databaseId -q '.[0].databaseId') --exit-status
 ```
 
-Não precisa de nenhuma chave/segredo — a API do Sofascore usada aqui é pública e gratuita.
+O fluxo padrão dispensa credenciais. O fallback opcional SportAPI, via
+RapidAPI, depende de credencial e cobre apenas calendário e resultados.
+
+#### Política de publicação dos dados
+
+O job de publicação usa `contents: write` somente para enviar um commit de dados sobre o mesmo SHA de `main` usado na geração. O push segue as proteções configuradas na branch. O job de preparação recebe `contents: read`.
+
+Se `main` avançar, prevalecem os artefatos já publicados nela. O patch da execução anterior perde a validade porque foi produzido a partir de outra Silver. Dispare uma **nova execução** em `main` para reaplicar a ingestão incremental e reconstruir Gold e exportações de forma consistente.
+
+### CI de pull requests
+
+O workflow [`ci.yml`](.github/workflows/ci.yml) roda no GitHub hospedado, com permissão de leitura. Ele exige testes Python e validação de Silver/Gold, além de lint, testes e build de produção do dashboard. Lacunas esperadas de temporadas em andamento e avisos legados documentados aparecem no relatório.
+
+Na raiz do repositório, com Python 3.12, Git Bash no Windows e Node.js 24, rode os mesmos checks antes de abrir ou revisar um PR:
+
+```bash
+python -m pip install -r datalake/requirements.txt
+python -m unittest discover -s datalake/tests -v
+python datalake/pipelines/validate_data.py
+npm --prefix dashboard ci
+npm --prefix dashboard run lint -- --max-warnings=0
+npm --prefix dashboard test
+npm --prefix dashboard run build
+```
 
 ### Pipeline legado via RapidAPI (opcional)
 
-`run_all.py` e `update_season.py` usam a [API-Football via RapidAPI](https://rapidapi.com/api-sports/api/api-football) (plano gratuito: 100 req/dia) em vez do Sofascore. Não é o fluxo usado pelo `.bat` nem pela GitHub Action, mas continua disponível como alternativa:
+`run_all.py` reconstrói o histórico a partir de Bronze e pode incluir a
+API-Football se uma chave estiver configurada. Para a alternativa incremental
+legada, use `update_season.py` com a API-Football via RapidAPI. O comando
+`run_all.py --skip-api` é uma reconstrução do histórico CSV, portanto use
+uma cópia separada se quiser preservar uma Silver completa.
 
 ```bash
 cp datalake/.env.example datalake/.env

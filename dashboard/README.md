@@ -20,6 +20,12 @@ You can start editing the page by modifying `app/page.tsx`. The page auto-update
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 
+## Testes locais
+
+Em `dashboard/`, execute `npm test` com Node.js 22.18 ou superior. Os testes
+cobrem as regras de probabilidades e simulação com partidas fictícias, usando
+o executor nativo do Node.js.
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:
