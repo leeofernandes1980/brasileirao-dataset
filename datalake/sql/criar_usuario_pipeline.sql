@@ -3,9 +3,9 @@
 -- ou: mysql -u root -p < datalake/sql/criar_usuario_pipeline.sql
 --
 -- ANTES DE RODAR: troque o valor de @senha_pipeline abaixo por uma senha forte
--- (20+ caracteres, só letras e números: o load_mysql.py monta uma URL de conexão
--- e símbolos como @ : / # quebram essa URL). NÃO commite o arquivo com a senha
--- preenchida; o hook do gitleaks bloqueia, mas o certo é nem chegar lá.
+-- (20+ caracteres; qualquer caractere é aceito, o load_mysql.py escapa a senha
+-- ao montar a conexão). NÃO commite o arquivo com a senha preenchida; o hook do
+-- gitleaks bloqueia, mas o certo é nem chegar lá.
 -- Depois coloque a mesma senha em datalake/.env (MYSQL_USER / MYSQL_PASSWORD).
 
 SET @senha_pipeline = '<<DEFINA_UMA_SENHA_FORTE_AQUI>>';

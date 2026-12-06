@@ -75,7 +75,7 @@ python update_season.py --rebuild-gold
 
 Use um usuário dedicado, com permissão só no banco `brasileirao_datalake`, em vez do `root`:
 
-1. Edite `sql/criar_usuario_pipeline.sql` e troque o placeholder pela senha escolhida (20+ letras e números; não commite o arquivo assim).
+1. Edite `sql/criar_usuario_pipeline.sql` e troque o placeholder pela senha escolhida (uma senha forte, 20+ caracteres; qualquer caractere vale; não commite o arquivo assim).
 2. Rode-o como `root` uma vez: `mysql -u root -p < sql/criar_usuario_pipeline.sql`.
 3. Em `datalake/.env`, preencha `MYSQL_USER=brasileirao_pipeline` e `MYSQL_PASSWORD` com a senha escolhida.
 4. `python pipelines/load_mysql.py`.

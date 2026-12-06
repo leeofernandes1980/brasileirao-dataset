@@ -18,6 +18,7 @@ from pathlib import Path
 import pandas as pd
 import pymysql
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import URL
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent.parent / ".env")
@@ -30,6 +31,25 @@ GOLD_DIR   = Path(__file__).parent.parent / "gold"
 
 # ── conexão ──────────────────────────────────────────────────────────────────
 
+def build_mysql_url(user: str, password: str, host: str, port: int | str,
+                    database: str | None = None) -> URL:
+    """Monta a URL de conexão sem concatenar strings.
+
+    URL.create escapa usuário e senha, então qualquer caractere (@ : / # % ?
+    espaço...) é aceito. Função pura: não conecta em nada.
+    database vazio/None → conecta sem banco (para CREATE DATABASE).
+    """
+    return URL.create(
+        "mysql+pymysql",
+        username=user,
+        password=password,
+        host=host,
+        port=int(port),
+        database=database or None,
+        query={"charset": "utf8mb4"},
+    )
+
+
 def _build_engine(database: str | None = None):
     host = os.getenv("MYSQL_HOST",     "localhost")
     port = os.getenv("MYSQL_PORT",     "3306")
@@ -37,11 +57,7 @@ def _build_engine(database: str | None = None):
     pwd  = os.getenv("MYSQL_PASSWORD", "")
     db   = database if database is not None else os.getenv("MYSQL_DATABASE", "brasileirao_datalake")
     # db="" → conecta sem banco (para CREATE DATABASE)
-    db_part = f"/{db}" if db else ""
-    return create_engine(
-        f"mysql+pymysql://{user}:{pwd}@{host}:{port}{db_part}?charset=utf8mb4",
-        pool_pre_ping=True,
-    )
+    return create_engine(build_mysql_url(user, pwd, host, port, db), pool_pre_ping=True)
 
 
 def ensure_database() -> None:
