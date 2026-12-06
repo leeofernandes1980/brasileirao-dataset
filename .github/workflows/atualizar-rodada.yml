@@ -12,44 +12,52 @@ on:
         required: false
         type: string
       fallback_rapidapi:
-        description: "Usar fallback RapidAPI (SportAPI) se o Sofascore bloquear com 403 — cota gratuita de só 50 req/mês, ligar apenas quando necessário"
+        description: "Usar o fallback RapidAPI (SportAPI) se o Sofascore mantiver um bloqueio HTTP 403/429 ou falhar a conexão"
         required: false
         type: boolean
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: atualizar-rodada
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   atualizar:
+    name: Preparar e validar dados
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, windows, brasileirao]
     timeout-minutes: 15
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      started_at: ${{ steps.timer.outputs.started_at }}
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Configurar git safe.directory
-        # actions/checkout só registra o safe.directory num HOME temporário
-        # (descartado ao final do próprio step), então o .gitconfig real do
-        # runner self-hosted nunca recebe essa exceção. Sem isso, qualquer
-        # "git config"/"git commit" rodado nos steps seguintes falha com
-        # "fatal: not in a git directory" (dubious ownership tratado como
-        # "repositório não encontrado" pelo git nesse comando).
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Instalar dependências
         run: py -3.12 -m pip install -r datalake/requirements.txt
 
+      - name: Registrar início da atualização
+        id: timer
+        run: |
+          started_at=$(date +%s)
+          printf 'BRASILEIRAO_UPDATE_STARTED_AT=%s\n' "$started_at" >> "$GITHUB_ENV"
+          printf 'started_at=%s\n' "$started_at" >> "$GITHUB_OUTPUT"
+
+      - name: Rodar testes do pipeline
+        run: py -3.12 -m unittest discover -s datalake/tests -v
+
       - name: Determinar rodadas pendentes
-        if: github.event.inputs.rodada == ''
+        if: inputs.rodada == ''
         working-directory: datalake/pipelines
-        continue-on-error: true  # falha aqui não deve travar a run — só não busca nada nesta execução
         run: |
           # "Pendente" = qualquer partida marcada "notstarted" com data já
           # passada — cobre a rodada da semana E qualquer rodada anterior
@@ -62,12 +70,9 @@ jobs:
       - name: Ingestão Sofascore (partidas + gols/cartões/estatísticas)
         working-directory: datalake/pipelines
         env:
-          RODADA: ${{ github.event.inputs.rodada }}
-          SOFASCORE_RAPIDAPI_FALLBACK: ${{ github.event.inputs.fallback_rapidapi == 'true' && '1' || '' }}
-          # secret (não arquivo .env) porque actions/checkout roda "git clean
-          # -ffdx" antes de cada run, apagando qualquer .env não versionado
-          # que sobrasse no workspace do runner self-hosted.
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
+          RODADA: ${{ inputs.rodada }}
+          SOFASCORE_RAPIDAPI_FALLBACK: ${{ inputs.fallback_rapidapi && '1' || '' }}
+          API_FOOTBALL_KEY: ${{ inputs.fallback_rapidapi && secrets.API_FOOTBALL_KEY || '' }}
         run: |
           # Roda agendada / sem input manual: busca só as rodadas com
           # partida pendente (detectadas no step anterior) em vez de
@@ -84,59 +89,118 @@ jobs:
             done
           else
             echo "Nenhuma rodada pendente — nada a buscar nesta execução."
+            printf '### Ingestão Sofascore\n\nNenhuma rodada pendente no calendário local.\n\n' >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Verificar se a ingestão trouxe dados novos
-        # A ingestão engole 403/429 do Sofascore como skip silencioso (pra não
-        # travar a run com um bloqueio temporário de terceiro) — então a run
-        # pode ficar 100% verde sem ter buscado nenhum dado novo, mascarando
-        # o problema. Este step só reconfere se as rodadas que estavam
-        # pendentes antes da ingestão continuam pendentes depois: se sim,
-        # é sinal de bloqueio persistente (não de "nada pra buscar mesmo").
+      - name: Registrar rodadas ainda pendentes
         if: env.RODADAS_PENDENTES != '' && env.RODADAS_PENDENTES != 'todas'
         working-directory: datalake/pipelines
-        continue-on-error: true
         run: |
           AINDA_PENDENTES=$(py -3.12 -W ignore rodada_atual.py --seasons 2026)
           if [ -n "$AINDA_PENDENTES" ]; then
-            echo "::warning::Rodada(s) detectada(s) como pendente(s) antes da ingestão ($RODADAS_PENDENTES) continuam sem resultado depois (ainda pendente(s): $AINDA_PENDENTES). Provável bloqueio 403 do Sofascore no IP deste runner — veja o log do step 'Ingestão Sofascore'. O commit desta run (se houver) não contém os placares dessas partidas."
+            echo "::warning::Rodadas ainda com partidas pendentes após a ingestão: $AINDA_PENDENTES."
+            printf 'Rodadas ainda com partidas pendentes: %s.\n\n' "$AINDA_PENDENTES" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Detectar mudanças na camada Silver
+        id: silver
+        run: |
+          # A exceção de propriedade vale somente para este comando.
+          git -c "safe.directory=$GITHUB_WORKSPACE" add -- ':(glob)datalake/silver/*.parquet'
+          if git -c "safe.directory=$GITHUB_WORKSPACE" diff --cached --quiet -- datalake/silver; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            echo 'Silver sem mudanças. Mantendo Gold e exportações atuais.'
+          elif [ "$?" -eq 1 ]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::error::Falha ao verificar mudanças na camada Silver.'
+            exit 1
           fi
 
       - name: Reconstruir camada Gold
+        if: steps.silver.outputs.changed == 'true'
         working-directory: datalake/pipelines
         run: py -3.12 -W ignore build_gold.py
 
+      - name: Validar Silver e Gold
+        working-directory: datalake/pipelines
+        run: py -3.12 validate_data.py --report ../reports/workflow-validation.json
+
       - name: Exportar dados para o dashboard
+        if: steps.silver.outputs.changed == 'true'
         working-directory: dashboard/scripts
         run: py -3.12 -W ignore export_data.py
 
-      - name: Commit e push se houver dados novos
+      - name: Empacotar somente os dados validados
+        id: patch
+        if: steps.silver.outputs.changed == 'true'
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add datalake/silver datalake/gold dashboard/public/data
-          if git diff --cached --quiet; then
-            echo "Nenhuma mudança nos dados — nada para publicar."
-            exit 0
-          fi
-          git commit -m "data: atualização automática de rodada (GitHub Actions)"
+          git -c "safe.directory=$GITHUB_WORKSPACE" add -- ':(glob)datalake/gold/*.parquet' \
+            ':(glob)dashboard/public/data/json/*.json' ':(glob)dashboard/public/data/parquet/*.parquet'
+          git -c "safe.directory=$GITHUB_WORKSPACE" diff --cached --binary --full-index --no-renames \
+            --output="$RUNNER_TEMP/brasileirao-data.patch" -- datalake/silver datalake/gold dashboard/public/data
+          test -s "$RUNNER_TEMP/brasileirao-data.patch"
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
 
-          # Os arquivos gerados (parquet/json) mudam a cada execução, então em
-          # caso de corrida com outro run só existe conflito de conteúdo
-          # binário/derivado — resolvemos sempre a favor da versão que acabamos
-          # de gerar (-X ours) em vez de deixar o push falhar.
-          for tentativa in 1 2 3 4 5; do
-            git fetch origin main
-            if git merge -X ours --no-edit origin/main; then
-              if git push origin HEAD:main; then
-                exit 0
-              fi
-            else
-              git merge --abort || true
+      - name: Transferir patch para o job de publicação
+        id: upload
+        if: steps.patch.outputs.ready == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: brasileirao-data-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/brasileirao-data.patch
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Resumir duração e resultado da preparação
+        if: always()
+        env:
+          UPDATE_JOB_STATUS: ${{ job.status }}
+        run: |
+          case "$UPDATE_JOB_STATUS" in
+            success) label="Sucesso" ;;
+            cancelled) label="Cancelada" ;;
+            *) label="Falha" ;;
+          esac
+          {
+            printf '### Resultado da preparação\n\n**%s**\n\n' "$label"
+            if [ -n "$BRASILEIRAO_UPDATE_STARTED_AT" ]; then
+              printf 'Duração após a instalação das dependências: %s s.\n\n' \
+                "$(( $(date +%s) - BRASILEIRAO_UPDATE_STARTED_AT ))"
             fi
-            echo "Push falhou (tentativa $tentativa/5), tentando novamente..."
-            sleep $((RANDOM % 10 + 5))
-          done
+          } >> "$GITHUB_STEP_SUMMARY"
 
-          echo "::error::Não foi possível publicar os dados após 5 tentativas."
-          exit 1
+  publicar:
+    name: Commit e push dos dados validados
+    needs: atualizar
+    if: github.ref == 'refs/heads/main' && needs.atualizar.result == 'success' && needs.atualizar.outputs.artifact_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.atualizar.outputs.artifact_id }}
+          path: ${{ runner.temp }}
+      - name: Publicar por avanço direto da main
+        run: bash .github/scripts/publish-data.sh "$GITHUB_SHA" "$RUNNER_TEMP/brasileirao-data.patch"
+      - name: Resumir resultado da publicação
+        if: always()
+        env:
+          UPDATE_JOB_STATUS: ${{ job.status }}
+          UPDATE_STARTED_AT: ${{ needs.atualizar.outputs.started_at }}
+        run: |
+          case "$UPDATE_JOB_STATUS" in
+            success) label="Sucesso" ;;
+            cancelled) label="Cancelada" ;;
+            *) label="Falha" ;;
+          esac
+          {
+            printf '### Publicação dos dados\n\n**%s**\n\n' "$label"
+            printf 'Duração total após a instalação das dependências: %s s.\n\n' \
+              "$(( $(date +%s) - UPDATE_STARTED_AT ))"
+          } >> "$GITHUB_STEP_SUMMARY"
