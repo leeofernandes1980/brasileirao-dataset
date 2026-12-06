@@ -1,0 +1,36 @@
+# Configuração do gitleaks (hook de pre-commit e varreduras manuais).
+# Estende as regras padrão e acrescenta senhas em texto, que a regra padrão não
+# pegou (caso real: senha curta do MySQL escrita em uma frase de markdown).
+title = "Brasileirão Dataset"
+
+[extend]
+useDefault = true
+
+# Senha entre aspas/crases depois de "senha", "password", "passwd", "pwd" ou
+# MYSQL_PASSWORD. Pega: senha `abc123`, password: "abc123", MYSQL_PASSWORD='abc123'.
+# Não pega: pwd = os.getenv(...), {pwd}, %VAR%, $VAR (sem aspas ou com chaves/$/%).
+[[rules]]
+id = "senha-em-texto-entre-aspas"
+description = "Senha escrita em texto (entre aspas ou crases) depois de senha/password/pwd"
+regex = '''(?i)\b(?:mysql_)?(?:senha|password|passwd|pwd)\b[\w"']{0,3}[ \t]*(?:[:=]|=>|\bé\b|\bis\b)?[ \t]*[`'"](?P<secret>[^\s`'"${}<>%()\[\]]{4,})[`'"]'''
+secretGroup = 1
+keywords = ["senha", "password", "passwd", "pwd"]
+
+# Atribuição sem aspas, estilo .env / .bat / yaml: MYSQL_PASSWORD=valor
+[[rules]]
+id = "senha-em-texto-atribuicao"
+description = "Atribuição de senha em texto puro (KEY_PASSWORD=valor)"
+regex = '''(?im)^[ \t]*(?:export[ \t]+|set[ \t]+)?(?:[A-Z0-9_]*_)?(?:password|passwd|senha|pwd)[ \t]*[:=][ \t]*(?P<secret>[^\s"'`#$%{}<>().,;\[\]]{4,})[ \t]*$'''
+secretGroup = 1
+keywords = ["password", "passwd", "senha", "pwd"]
+
+[allowlist]
+description = "Placeholders, fixtures de teste e este próprio arquivo"
+paths = [
+  '''^\.gitleaks\.toml$''',
+  '''^datalake/tests/''',
+  '''^dashboard/tests/''',
+]
+regexes = [
+  '''(?i)(?:defina|troque|sua_|seu_|your|changeme|example|placeholder|xxxx|<<)''',
+]

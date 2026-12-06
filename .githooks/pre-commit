@@ -1,0 +1,10 @@
+#!/bin/sh
+# Pre-commit: bloqueia o commit se o gitleaks achar segredo nos arquivos em stage.
+# Ativar (uma vez por clone):  git config core.hooksPath .githooks
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks não encontrado." >&2
+  echo "  Instale: winget install --id Gitleaks.Gitleaks   (ou: scoop install gitleaks)" >&2
+  exit 1
+fi
+cd "$(git rev-parse --show-toplevel)" || exit 1
+exec gitleaks git --pre-commit --staged --redact --verbose --config .gitleaks.toml

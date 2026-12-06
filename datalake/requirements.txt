@@ -5,3 +5,9 @@ requests>=2.31.0
 python-dotenv>=1.0.0
 tqdm>=4.66.0
 truststore>=0.9.0
+
+# Banco local do pipeline (MySQL): dependências de pipelines/load_mysql.py
+sqlalchemy>=2.0.0
+pymysql>=1.1.0
+# Necessário para o MySQL 8 (autenticação caching_sha2_password) via pymysql
+cryptography>=42.0.0
