@@ -9,25 +9,26 @@ Endpoints:
     /event/{id}/incidents                                 → gols/cartões
 
   RapidAPI "SportAPI" (sportapi7.p.rapidapi.com) — espelho 1:1 da API pública
-  acima (mesmos paths, mesmo JSON), usado como fallback quando a API
-  pública mantém um bloqueio HTTP 403/429 ou tem uma falha de conexão. Plano
+  acima (mesmos paths, mesmo JSON), usado como fallback opcional quando a API
+  pública continua indisponível após um 403/429 ou falha de conexão. Plano
   gratuito é limitado a 50 requisições/MÊS (bem mais escasso que a API
   pública), então o fallback só é usado para o essencial — rodadas/placares
   (`get_rounds`/`get_matches`) — e nunca para estatísticas/escalações, e
   fica desligado por padrão (variável SOFASCORE_RAPIDAPI_FALLBACK=1).
 """
 import json, time, logging, os
+from collections import Counter
+from datetime import datetime, timezone
 import truststore; truststore.inject_into_ssl()
 import requests
 from pathlib import Path
-from dotenv import load_dotenv
-
-load_dotenv(Path(__file__).parent.parent / ".env")
+from club_names import alias_usage, canonicalize_club_name
+from config import API_CACHE_DIR, API_FOOTBALL_KEY, TEAMS_PER_SEASON
 
 log = logging.getLogger(__name__)
 
 # ── RapidAPI "SportAPI" (fallback pontual quando a API pública bloqueia) ────
-_KEY  = os.getenv("API_FOOTBALL_KEY", "")
+_KEY  = API_FOOTBALL_KEY
 _HOST = "sportapi7.p.rapidapi.com"
 _BASE = "https://sportapi7.p.rapidapi.com/api/v1"
 _HDR  = {"x-rapidapi-key": _KEY, "x-rapidapi-host": _HOST}
@@ -57,13 +58,14 @@ SEASON_IDS = {
 _INTERVAL_RAPID  = 7.0   # seg entre chamadas RapidAPI (free ≈ 10 req/min)
 _INTERVAL_PUBLIC = 1.5   # seg entre chamadas API pública
 
-_CACHE_DIR = Path(__file__).parent.parent / "bronze" / "api_cache"
-_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+_CACHE_DIR = API_CACHE_DIR
 
-# Circuit breaker: após vários bloqueios seguidos, assume que o IP está
-# temporariamente bloqueado e para de esperar/reter — só tenta uma vez.
-_MAX_CONSECUTIVE_BLOCKS = 3
-_consecutive_blocks = 0
+_BLOCKED_STATUSES = (403, 429)
+_block_counts: Counter[int] = Counter()
+
+
+class SofascoreRequestError(RuntimeError):
+    """Falha remota com contexto suficiente para o log, sem corpo ou headers."""
 
 
 # ── helpers de cache ──────────────────────────────────────────────────────
@@ -79,88 +81,134 @@ def _rapidapi_fallback_allowed(path: str) -> bool:
     return path.strip("/").startswith("unique-tournament/")
 
 
-def _get_via_rapidapi(path: str) -> dict:
+def _request(base: str, path: str, headers: dict) -> requests.Response:
+    try:
+        response = requests.get(f"{base}/{path.lstrip('/')}", headers=headers, timeout=30)
+    except requests.RequestException as exc:
+        raise SofascoreRequestError(f"{path}: falha de rede ({type(exc).__name__})") from None
+    if response.status_code in _BLOCKED_STATUSES:
+        _block_counts[response.status_code] += 1
+    return response
+
+
+def get_block_counts(*, reset: bool = False) -> dict[int, int]:
+    counts = {status: _block_counts[status] for status in _BLOCKED_STATUSES}
+    if reset:
+        _block_counts.clear()
+    return counts
+
+
+def _response_data(response: requests.Response, path: str) -> dict:
+    if not 200 <= response.status_code < 300:
+        raise SofascoreRequestError(f"{path}: HTTP {response.status_code}")
+    try:
+        data = response.json()
+    except ValueError:
+        raise SofascoreRequestError(f"{path}: resposta JSON inválida") from None
+    if not isinstance(data, dict) or "error" in data:
+        raise SofascoreRequestError(f"{path}: formato inesperado ou erro remoto no JSON")
+    return data
+
+
+def _get_via_rapidapi(path: str, *, refresh: bool = False) -> dict:
     """Chama o mesmo path via proxy RapidAPI "SportAPI" (sportapi7), com
     cache próprio. Usado só como fallback pontual — ver módulo docstring."""
     slug = path.strip("/").replace("/", "_")
     cache = _cache_path("rapid", slug)
-    if cache.exists():
+    if cache.exists() and not refresh:
         log.debug("cache hit (rapid): %s", cache.name)
         return json.loads(cache.read_text(encoding="utf-8"))
 
-    url = f"{_BASE}/{path.lstrip('/')}"
     log.info("RapidAPI (fallback) GET %s", path)
     time.sleep(_INTERVAL_RAPID)
 
-    r = requests.get(url, headers=_HDR, timeout=30)
-    r.raise_for_status()
-    data = r.json()
+    data = _response_data(_request(_BASE, path, _HDR), path)
+    expected = "rounds" if path.endswith("/rounds") else "events"
+    if not isinstance(data.get(expected), list) or not data[expected]:
+        raise SofascoreRequestError(f"{path}: fallback sem {expected} utilizáveis")
     cache.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return data
 
 
-def _get_public(path: str) -> dict:
+def _fallback_after_public_failure(
+    path: str, *, refresh_unfinished: bool, failure: str,
+) -> dict | None:
+    """Tenta o proxy pago somente quando o disparo manual o habilitou."""
+    if not (_RAPIDAPI_FALLBACK_ENABLED and _KEY and _rapidapi_fallback_allowed(path)):
+        return None
+    log.warning("Tentando fallback SportAPI para %s após %s", path, failure)
+    try:
+        data = _get_via_rapidapi(path, refresh=refresh_unfinished)
+    except SofascoreRequestError as exc:
+        log.warning("Falha no fallback SportAPI: %s", exc)
+        return None
+    log.warning("Sofascore em %s (%s) recuperado via SportAPI", path, failure)
+    return data
+
+
+def _get_public(path: str, *, refresh_unfinished: bool = False) -> dict:
     """Chama api.sofascore.com (API pública) com cache. Retorna {} em 404.
 
-    Em bloqueio persistente ou falha de conexão, tenta o fallback RapidAPI
-    se habilitado e o path for elegível.
+    Após um 403/429, faz uma única nova tentativa. Quando habilitado, o
+    SportAPI também recupera falhas de conexão nos endpoints essenciais.
     """
     slug = path.strip("/").replace("/", "_").replace("{", "").replace("}", "")
     cache = _cache_path("pub", slug)
     if cache.exists():
-        log.debug("cache hit (pub): %s", cache.name)
-        return json.loads(cache.read_text(encoding="utf-8"))
+        cached = json.loads(cache.read_text(encoding="utf-8"))
+        events = cached.get("events", [])
+        if not refresh_unfinished or (
+            events and all(ev.get("status", {}).get("type") == "finished" for ev in events)
+        ):
+            log.debug("cache hit (pub): %s", cache.name)
+            return cached
 
-    url = f"{_BASE_PUBLIC}/{path.lstrip('/')}"
-    log.info("Public GET %s", url)
+    log.info("Sofascore GET %s", path)
     time.sleep(_INTERVAL_PUBLIC)
+    try:
+        response = _request(_BASE_PUBLIC, path, _HDR_PUBLIC)
+    except SofascoreRequestError as exc:
+        data = _fallback_after_public_failure(
+            path, refresh_unfinished=refresh_unfinished, failure=str(exc),
+        )
+        if data is None:
+            raise
+        cache.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        return data
+    first_status = response.status_code
 
-    global _consecutive_blocks
-
-    def _fallback_or_empty() -> dict:
-        if _RAPIDAPI_FALLBACK_ENABLED and _KEY and _rapidapi_fallback_allowed(path):
-            log.warning("Tentando fallback RapidAPI (SportAPI) para %s...", path)
-            try:
-                data = _get_via_rapidapi(path)
-                # também grava no cache "pub" — evita reter (e regravar cota)
-                # se o mesmo path for pedido de novo ainda nesta execução.
-                cache.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-                return data
-            except Exception as exc:
-                log.warning("Fallback RapidAPI também falhou em %s: %s", path, exc)
+    if first_status == 404:
+        log.debug("404 (sem dados): %s", path)
         return {}
 
-    try:
-        r = requests.get(url, headers=_HDR_PUBLIC, timeout=30)
+    if first_status in _BLOCKED_STATUSES:
+        wait = 30 if first_status == 429 else 15
+        log.warning("Sofascore HTTP %d em %s; nova tentativa em %ds", first_status, path, wait)
+        time.sleep(wait)
+        try:
+            response = _request(_BASE_PUBLIC, path, _HDR_PUBLIC)
+        except SofascoreRequestError as exc:
+            network_failure = str(exc).split(": ", 1)[-1]
+            failure = f"HTTP {first_status}; nova tentativa com {network_failure}"
+            data = _fallback_after_public_failure(
+                path, refresh_unfinished=refresh_unfinished, failure=failure,
+            )
+            if data is not None:
+                cache.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                return data
+            raise SofascoreRequestError(f"{path}: {failure}") from None
+        if response.status_code in (*_BLOCKED_STATUSES, 404):
+            log.warning("Sofascore HTTP %d na nova tentativa para %s", response.status_code, path)
+            failure = f"HTTP {first_status}; nova tentativa HTTP {response.status_code}"
+            data = _fallback_after_public_failure(
+                path, refresh_unfinished=refresh_unfinished, failure=failure,
+            )
+            if data is not None:
+                cache.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                return data
+            raise SofascoreRequestError(f"{path}: {failure}")
 
-        if r.status_code == 404:
-            log.debug("404 (sem dados): %s", path)
-            return {}
-
-        if r.status_code in (429, 403):
-            if _consecutive_blocks >= _MAX_CONSECUTIVE_BLOCKS:
-                log.warning("%d em %s — IP provavelmente bloqueado, pulando sem retry", r.status_code, path)
-                return _fallback_or_empty()
-
-            wait = 30 if r.status_code == 429 else 15
-            log.warning("%d em %s — aguardando %ds e tentando novamente...", r.status_code, path, wait)
-            time.sleep(wait)
-            r = requests.get(url, headers=_HDR_PUBLIC, timeout=30)
-            if r.status_code in (403, 404, 429):
-                _consecutive_blocks += 1
-                log.warning("%d persistente — ignorando %s (rodada indisponível ou bloqueada)", r.status_code, path)
-                return _fallback_or_empty()
-    except (requests.ConnectionError, requests.Timeout) as exc:
-        log.warning("Falha de conexão com Sofascore em %s (%s)", path, type(exc).__name__)
-        data = _fallback_or_empty()
-        if data:
-            log.warning("%s recuperado via SportAPI", path)
-            return data
-        raise
-
-    _consecutive_blocks = 0
-    r.raise_for_status()
-    data = r.json()
+    data = _response_data(response, path)
     cache.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return data
 
@@ -174,29 +222,20 @@ def get_rounds(season: int) -> list[int]:
     rounds = data.get("rounds", [])
     if rounds:
         return [r["round"] for r in rounds]
-    # fallback: Brasileirao sempre tem 38 rodadas
-    return list(range(1, 39))
+    # Temporadas anteriores a 2006 tinham mais de 20 clubes.
+    return list(range(1, 2 * (TEAMS_PER_SEASON[season] - 1) + 1))
 
 
 def get_matches(season: int, round_: int) -> list[dict]:
     """Retorna partidas de uma rodada via API publica (10 partidas por rodada).
 
-    Rodadas com jogos ainda não finalizados nunca usam cache velho: o cache
-    é descartado e a rodada é buscada de novo, para não ficar presa em
+    Rodadas com jogos ainda não finalizados são buscadas de novo,
+    para não ficar presas em
     "notstarted"/placar antigo depois que os jogos começam ou terminam.
     """
     sid = SEASON_IDS[season]
     path = f"unique-tournament/{TOURNAMENT_ID}/season/{sid}/events/round/{round_}"
-    slug = path.strip("/").replace("/", "_").replace("{", "").replace("}", "")
-    cache = _cache_path("pub", slug)
-
-    if cache.exists():
-        cached_events = json.loads(cache.read_text(encoding="utf-8")).get("events", [])
-        if cached_events and all(ev.get("status", {}).get("type") == "finished" for ev in cached_events):
-            return cached_events
-        cache.unlink()
-
-    data = _get_public(path)
+    data = _get_public(path, refresh_unfinished=True)
     return data.get("events", [])
 
 
@@ -214,36 +253,13 @@ def get_incidents(match_id: int) -> list[dict]:
     return data.get("incidents", [])
 
 
-# ── normalização de nomes ─────────────────────────────────────────────────────
-# Sofascore usa nomes completos/acentuados; padroniza para os nomes do CSV histórico.
-_TEAM_NAMES: dict[str, str] = {
-    "Athletico":            "Athletico-PR",
-    "Atlético Paranaense":  "Athletico-PR",
-    "Atlético Goianiense":  "Atletico-GO",
-    "Atlético Mineiro":     "Atletico-MG",
-    "Botafogo":             "Botafogo-RJ",
-    "Ceará":                "Ceara",
-    "Criciúma":             "Criciuma",
-    "Cuiabá":               "Cuiaba",
-    "Grêmio":               "Gremio",
-    "Goiás":                "Goias",
-    "Red Bull Bragantino":  "Bragantino",
-    "São Paulo":            "Sao Paulo",
-    "Sport Recife":         "Sport",
-    "Vasco da Gama":        "Vasco",
-    "Vitória":              "Vitoria",
-    "América Mineiro":      "America-MG",
-    "América-MG":           "America-MG",
-    "Avaí":                 "Avai",
-    "Náutico":              "Nautico",
-    "Paraná":               "Parana",
-    "Ponte Preta":          "Ponte Preta",
-}
-
 def _norm(name: str | None) -> str | None:
-    if name is None:
-        return None
-    return _TEAM_NAMES.get(name, name)
+    """Normalize through the versioned registry and track every alias used."""
+    return canonicalize_club_name(name, track=True)
+
+
+def get_alias_usage(*, reset: bool = False) -> dict[tuple[str, str], int]:
+    return alias_usage(reset=reset)
 
 
 # ── parsers ───────────────────────────────────────────────────────────────────
@@ -257,9 +273,8 @@ def parse_match(ev: dict, season: int, round_: int) -> dict:
     ts    = ev.get("startTimestamp")
     status = ev.get("status", {}).get("type", "")
 
-    import datetime
     if ts:
-        dt = datetime.datetime.utcfromtimestamp(ts)
+        dt = datetime.fromtimestamp(ts, timezone.utc)
         data_str = dt.strftime("%Y-%m-%d")
         hora_str = dt.strftime("%H:%M")
     else:
@@ -298,7 +313,12 @@ def parse_match(ev: dict, season: int, round_: int) -> dict:
     }
 
 
-def parse_statistics(match_id: int, stats: list[dict]) -> list[dict]:
+def parse_statistics(
+    match_id: int,
+    stats: list[dict],
+    home_name: str = "mandante",
+    away_name: str = "visitante",
+) -> list[dict]:
     rows = []
     for period_block in stats:
         if period_block.get("period") != "ALL":
@@ -339,7 +359,7 @@ def parse_statistics(match_id: int, stats: list[dict]) -> list[dict]:
             "fonte":           "sofascore",
         }
 
-    return [team_row("mandante", stat_map_h), team_row("visitante", stat_map_a)]
+    return [team_row(home_name, stat_map_h), team_row(away_name, stat_map_a)]
 
 
 def parse_incidents(match_id: int, incidents: list[dict], home_name: str, away_name: str) -> tuple[list, list]:
@@ -349,6 +369,10 @@ def parse_incidents(match_id: int, incidents: list[dict], home_name: str, away_n
         player = inc.get("player", {})
         nome = player.get("name") if player else inc.get("playerName")
         minuto = inc.get("time")
+        try:
+            minuto = int(minuto) if minuto is not None and int(minuto) >= 0 else None
+        except (TypeError, ValueError):
+            minuto = None
         is_home = inc.get("isHome", True)
         clube = home_name if is_home else away_name
 

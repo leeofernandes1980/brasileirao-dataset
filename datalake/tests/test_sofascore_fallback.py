@@ -1,5 +1,6 @@
 import sys
 import unittest
+from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -17,7 +18,7 @@ class SofascoreConnectionFallbackTest(unittest.TestCase):
             _RAPIDAPI_FALLBACK_ENABLED=True,
             _KEY="fixture-key",
             _HDR={},
-            _consecutive_blocks=0,
+            _block_counts=Counter(),
         ))
         self.enterContext(patch.object(sofascore.time, "sleep"))
         self.http = self.enterContext(patch.object(sofascore.requests, "get"))
@@ -48,15 +49,13 @@ class SofascoreConnectionFallbackTest(unittest.TestCase):
 
     def test_connection_failure_on_details_does_not_use_fallback(self):
         self.http.side_effect = sofascore.requests.ConnectionError("connection reset")
-        with self.assertLogs("api_sofascore", level="WARNING"):
-            with self.assertRaises(sofascore.requests.ConnectionError):
-                sofascore.get_statistics(100)
+        with self.assertRaises(sofascore.SofascoreRequestError):
+            sofascore.get_statistics(100)
         self.http.assert_called_once()
 
     def test_connection_failure_without_opt_in_does_not_use_fallback(self):
         self.http.side_effect = sofascore.requests.ConnectionError("connection reset")
         with patch.object(sofascore, "_RAPIDAPI_FALLBACK_ENABLED", False):
-            with self.assertLogs("api_sofascore", level="WARNING"):
-                with self.assertRaises(sofascore.requests.ConnectionError):
-                    sofascore.get_matches(2026, 37)
+            with self.assertRaises(sofascore.SofascoreRequestError):
+                sofascore.get_matches(2026, 37)
         self.http.assert_called_once()
