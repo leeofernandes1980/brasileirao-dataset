@@ -1,6 +1,6 @@
 # Testando o banco no MySQL Workbench
 
-Conexão: `127.0.0.1:3306`, usuário `root`, senha `310783`, banco `brasileirao_datalake`.
+Conexão: use os valores de `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD` e `MYSQL_DATABASE` do seu `datalake/.env` (modelo em `datalake/.env.example`; usuário dedicado: `datalake/sql/criar_usuario_pipeline.sql`). Nunca escreva a senha neste arquivo.
 
 Cole os blocos abaixo em uma aba SQL do Workbench (Ctrl+Enter executa o statement onde está o cursor).
 

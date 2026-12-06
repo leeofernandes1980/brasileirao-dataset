@@ -49,3 +49,34 @@ b-2019
 
 # Marcadores de sessão
 dashboard/criamos
+
+# ── Segredos e credenciais (auditoria 2026-12-06) ────────────────────────────
+.env.*
+*.env
+!.env.example
+!*.env.example
+.env.local
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*
+service-account*.json
+.npmrc
+.pypirc
+.netrc
+.vercel
+
+# Claude Code: configuração local e marcadores de sessão
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+
+# Notebooks, bancos locais e dumps
+.ipynb_checkpoints/
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+
+# Notas locais (podem conter credenciais)
+*_LOCAL.md

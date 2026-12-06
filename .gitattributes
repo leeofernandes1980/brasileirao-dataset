@@ -1,0 +1,2 @@
+# Hooks são scripts shell: precisam de LF mesmo no Windows
+.githooks/* text eol=lf

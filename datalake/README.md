@@ -69,6 +69,28 @@ python update_season.py --fixtures-only --rebuild-gold
 python update_season.py --rebuild-gold
 ```
 
+### Carga no MySQL local (opcional)
+
+`pipelines/load_mysql.py` copia as camadas Silver e Gold para um MySQL local. Ele lê `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD` e `MYSQL_DATABASE` do `datalake/.env` (modelo em `.env.example`).
+
+Use um usuário dedicado, com permissão só no banco `brasileirao_datalake`, em vez do `root`:
+
+1. Edite `sql/criar_usuario_pipeline.sql` e troque o placeholder pela senha escolhida (20+ letras e números; não commite o arquivo assim).
+2. Rode-o como `root` uma vez: `mysql -u root -p < sql/criar_usuario_pipeline.sql`.
+3. Em `datalake/.env`, preencha `MYSQL_USER=brasileirao_pipeline` e `MYSQL_PASSWORD` com a senha escolhida.
+4. `python pipelines/load_mysql.py`.
+
+Nunca coloque senhas em arquivos versionados (README, notas, scripts): o hook de pre-commit (veja abaixo) bloqueia esse tipo de commit.
+
+### Segredos e hook de pre-commit
+
+O repositório é público. O `.githooks/pre-commit` roda o [gitleaks](https://github.com/gitleaks/gitleaks) nos arquivos em stage, com a configuração `.gitleaks.toml` (regras padrão + senhas em texto). Em cada clone, uma vez:
+
+```bash
+winget install --id Gitleaks.Gitleaks   # Windows (ou: scoop install gitleaks)
+git config core.hooksPath .githooks
+```
+
 ### Consultas com DuckDB
 
 ```python
