@@ -23,27 +23,19 @@ echo Python: %PYTHON%
 echo Pipelines: %PIPELINES%
 echo.
 
-:: [1/5] Ingestao de partidas (placares)
-echo [1/5] Buscando resultados da ultima rodada...
+:: [1/4] Ingestao de partidas e detalhes
+echo [1/4] Buscando partidas, gols, cartoes, estatisticas e escalacoes...
 cd /d "%PIPELINES%"
-%PYTHON% -W ignore ingest_sofascore.py --seasons 2026 --fixtures-only
+%PYTHON% -W ignore ingest_sofascore.py --seasons 2026
 if errorlevel 1 (
-    echo ERRO na ingestao de partidas. Verifique a conexao com a internet.
+    echo ERRO na ingestao Sofascore. Consulte o log acima.
     pause
     exit /b 1
 )
 
-:: [2/5] Ingestao de detalhes (gols, cartoes, escalacoes)
+:: [2/4] Reconstruir tabelas analiticas (Gold)
 echo.
-echo [2/5] Buscando gols e cartoes da ultima rodada...
-%PYTHON% -W ignore ingest_sofascore.py --seasons 2026
-if errorlevel 1 (
-    echo AVISO: Erro ao buscar detalhes. Continuando com dados de placar...
-)
-
-:: [3/5] Reconstruir tabelas analiticas (Gold)
-echo.
-echo [3/5] Reconstruindo tabelas analiticas (Gold)...
+echo [2/4] Reconstruindo tabelas analiticas (Gold)...
 %PYTHON% -W ignore build_gold.py
 if errorlevel 1 (
     echo ERRO ao construir camada Gold.
@@ -51,18 +43,20 @@ if errorlevel 1 (
     exit /b 1
 )
 
-:: [4/5] Exportar dados para o dashboard (JSON + Parquet)
+:: [3/4] Exportar dados para o dashboard (JSON + Parquet)
 echo.
-echo [4/5] Exportando dados para o dashboard...
+echo [3/4] Exportando dados para o dashboard...
 cd /d "%DASHBOARD_SCRIPTS%"
 %PYTHON% -W ignore export_data.py
 if errorlevel 1 (
-    echo AVISO: Erro ao exportar dados para o dashboard.
+    echo ERRO ao exportar dados para o dashboard.
+    pause
+    exit /b 1
 )
 
-:: [5/5] Atualizar MySQL
+:: [4/4] Atualizar MySQL
 echo.
-echo [5/5] Atualizando MySQL...
+echo [4/4] Atualizando MySQL...
 cd /d "%PIPELINES%"
 %PYTHON% -W ignore load_mysql.py
 if errorlevel 1 (

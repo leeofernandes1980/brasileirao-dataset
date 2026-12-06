@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState, useRef } from "react";
 import { Play, RotateCcw, Database } from "lucide-react";
+import type { AsyncDuckDB } from "@duckdb/duckdb-wasm";
 
 const EXEMPLOS = [
   {
@@ -45,9 +46,9 @@ ORDER BY temporada DESC`,
 ];
 
 export default function Consultas() {
-  const [db, setDb] = useState<any>(null);
+  const [db, setDb] = useState<AsyncDuckDB | null>(null);
   const [sql, setSql] = useState(EXEMPLOS[0].sql);
-  const [rows, setRows] = useState<any[]>([]);
+  const [rows, setRows] = useState<Record<string, unknown>[]>([]);
   const [cols, setCols] = useState<string[]>([]);
   const [erro, setErro] = useState("");
   const [loading, setLoading] = useState(false);
@@ -97,8 +98,8 @@ export default function Consultas() {
 
         await conn.close();
         setDb(dbInst);
-      } catch (e: any) {
-        setErro("Erro ao inicializar DuckDB: " + e.message);
+      } catch (e) {
+        setErro("Erro ao inicializar DuckDB: " + (e instanceof Error ? e.message : String(e)));
       } finally {
         setDbLoading(false);
       }
@@ -117,17 +118,17 @@ export default function Consultas() {
       const conn   = await db.connect();
       const result = await conn.query(sql);
       await conn.close();
-      const schema = result.schema.fields.map((f: any) => f.name);
-      const data   = result.toArray().map((r: any) => {
-        const obj: any = {};
-        schema.forEach((col: string) => { obj[col] = r[col]; });
+      const schema = result.schema.fields.map(f => f.name);
+      const data   = result.toArray().map(r => {
+        const obj: Record<string, unknown> = {};
+        schema.forEach(col => { obj[col] = r[col]; });
         return obj;
       });
       setCols(schema);
       setRows(data);
       setTempo(Math.round(performance.now() - t0));
-    } catch (e: any) {
-      setErro(e.message);
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
     }

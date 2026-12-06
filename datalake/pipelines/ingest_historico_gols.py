@@ -14,26 +14,15 @@ Uso:
 """
 import argparse, logging
 import pandas as pd
-from pathlib import Path
 from tqdm import tqdm
 import api_sofascore as sf
 from config import SILVER_DIR
+from parquet_upsert import upsert_parquet
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 log = logging.getLogger(__name__)
 
 DEFAULT_SEASONS = list(range(2003, 2014))  # 2003 a 2013
-
-
-def _upsert(path: Path, new_df: pd.DataFrame, keys: list[str]) -> None:
-    if path.exists():
-        existing = pd.read_parquet(path)
-        combined = pd.concat([existing, new_df], ignore_index=True)
-    else:
-        combined = new_df
-    combined = combined.drop_duplicates(subset=keys, keep="last")
-    combined.to_parquet(path, index=False, engine="pyarrow")
-    log.info("  %-30s  total=%d  (novos=%d)", path.name, len(combined), len(new_df))
 
 
 def ingest_season(season: int) -> tuple[list, list]:
@@ -90,15 +79,15 @@ def main() -> None:
         df_gols = pd.DataFrame(all_gols)
         df_gols["partida_id"] = pd.to_numeric(df_gols["partida_id"], errors="coerce").astype("Int64")
         df_gols["minuto"]     = pd.to_numeric(df_gols["minuto"],     errors="coerce").astype("Int64")
-        _upsert(SILVER_DIR / "gols.parquet", df_gols,
-                keys=["partida_id", "atleta", "minuto"])
+        upsert_parquet(SILVER_DIR / "gols.parquet", df_gols,
+                       keys=["partida_id", "atleta", "minuto"])
 
     if all_cartoes:
         df_cartoes = pd.DataFrame(all_cartoes)
         df_cartoes["partida_id"] = pd.to_numeric(df_cartoes["partida_id"], errors="coerce").astype("Int64")
         df_cartoes["minuto"]     = pd.to_numeric(df_cartoes["minuto"],     errors="coerce").astype("Int64")
-        _upsert(SILVER_DIR / "cartoes.parquet", df_cartoes,
-                keys=["partida_id", "atleta", "minuto"])
+        upsert_parquet(SILVER_DIR / "cartoes.parquet", df_cartoes,
+                       keys=["partida_id", "atleta", "minuto"])
 
     log.info("=== Backfill concluído: %d gols, %d cartões ===",
              len(all_gols), len(all_cartoes))

@@ -1,5 +1,6 @@
 """
-Ingests Brasileirão data for 2024, 2025, and 2026 from the API-Football.
+Legacy option for ingesting Brasileirão data from API-Football.
+Use ingest_sofascore.py for the current production source.
 
 For each season it fetches:
   - All fixtures (partidas)
@@ -17,34 +18,15 @@ Free-tier quota: 100 req/day.
 import argparse
 import logging
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
-from pathlib import Path
 from tqdm import tqdm
 import api_football as af
 from config import SILVER_DIR, NEW_SEASONS
+from parquet_upsert import upsert_parquet
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 log = logging.getLogger(__name__)
 
 SILVER_DIR.mkdir(parents=True, exist_ok=True)
-
-
-# ── upsert helpers ────────────────────────────────────────────────────────────
-
-def _load_existing(path: Path) -> pd.DataFrame:
-    if path.exists():
-        return pd.read_parquet(path)
-    return pd.DataFrame()
-
-
-def _upsert_parquet(path: Path, new_df: pd.DataFrame, key_cols: list[str]) -> None:
-    """Append new rows, removing duplicates by key_cols."""
-    existing = _load_existing(path)
-    combined = pd.concat([existing, new_df], ignore_index=True)
-    combined = combined.drop_duplicates(subset=key_cols, keep="last")
-    combined.to_parquet(path, index=False, engine="pyarrow")
-    log.info("%-30s  total=%d  (novos=%d)", path.name, len(combined), len(new_df))
 
 
 # ── partidas ──────────────────────────────────────────────────────────────────
@@ -57,8 +39,7 @@ def ingest_partidas(seasons: list[int]) -> dict[int, list[dict]]:
         log.info("Buscando partidas — temporada %d", season)
         raw = af.get_fixtures(season)
         if not raw:
-            log.warning("Sem dados para %d", season)
-            continue
+            raise RuntimeError(f"API-Football não retornou partidas para {season}")
 
         rows = [af.parse_fixture(f) for f in raw]
         for r in rows:
@@ -69,7 +50,7 @@ def ingest_partidas(seasons: list[int]) -> dict[int, list[dict]]:
 
         all_fixtures[season] = raw   # keep originals for detail fetches
         df = pd.DataFrame(rows)
-        _upsert_parquet(SILVER_DIR / "partidas.parquet", df, key_cols=["partida_id"])
+        upsert_parquet(SILVER_DIR / "partidas.parquet", df, ["partida_id"])
 
     return all_fixtures
 
@@ -88,7 +69,7 @@ def ingest_standings(seasons: list[int]) -> None:
 
     df = pd.DataFrame(rows)
     df["fonte"] = "api_football"
-    _upsert_parquet(SILVER_DIR / "classificacao.parquet", df, key_cols=["temporada", "clube"])
+    upsert_parquet(SILVER_DIR / "classificacao.parquet", df, ["temporada", "clube"])
 
 
 # ── per-fixture detail (stats, events, lineups) ───────────────────────────────
@@ -133,24 +114,31 @@ def ingest_fixture_details(raw_fixtures: dict[int, list[dict]]) -> None:
                         "partida_id": fid, "fonte": "api_football"})
             all_escalacoes.append(row)
 
-    if all_stats:
-        _upsert_parquet(SILVER_DIR / "estatisticas.parquet",
-                        pd.DataFrame(all_stats), ["partida_id", "clube"])
-    if all_gols:
-        _upsert_parquet(SILVER_DIR / "gols.parquet",
-                        pd.DataFrame(all_gols),  ["partida_id", "atleta", "minuto"])
-    if all_cartoes:
-        _upsert_parquet(SILVER_DIR / "cartoes.parquet",
-                        pd.DataFrame(all_cartoes), ["partida_id", "atleta", "minuto"])
-    if all_escalacoes:
-        _upsert_parquet(SILVER_DIR / "escalacoes.parquet",
-                        pd.DataFrame(all_escalacoes), ["partida_id", "clube", "atleta"])
+    for table, rows, keys in (
+        ("estatisticas", all_stats, ["partida_id", "clube"]),
+        ("gols", all_gols, ["partida_id", "atleta", "minuto"]),
+        ("cartoes", all_cartoes, ["partida_id", "atleta", "minuto"]),
+        ("escalacoes", all_escalacoes, ["partida_id", "clube", "atleta"]),
+    ):
+        if rows:
+            upsert_parquet(SILVER_DIR / f"{table}.parquet", pd.DataFrame(rows), keys)
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
+def ingest_seasons(seasons: list[int], *, fixtures_only: bool = False) -> None:
+    log.info("=== Ingestão legada API-Football iniciada ===")
+    raw_fixtures = ingest_partidas(seasons)
+    ingest_standings(seasons)
+    if not fixtures_only:
+        ingest_fixture_details(raw_fixtures)
+    else:
+        log.info("--fixtures-only: detalhes por partida ignorados")
+    log.info("=== Ingestão legada API-Football concluída ===")
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Ingere dados de 2024-2026 via API-Football")
+    parser = argparse.ArgumentParser(description="Ingestão legada via API-Football")
     parser.add_argument(
         "--seasons", nargs="+", type=int, default=NEW_SEASONS,
         help="Temporadas a buscar (padrão: 2024 2025 2026)",
@@ -161,16 +149,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    log.info("=== Ingestão 2024-2026 iniciada ===")
-    raw_fixtures = ingest_partidas(args.seasons)
-    ingest_standings(args.seasons)
-
-    if not args.fixtures_only:
-        ingest_fixture_details(raw_fixtures)
-    else:
-        log.info("--fixtures-only: detalhes por partida ignorados")
-
-    log.info("=== Ingestão 2024-2026 concluída ===")
+    ingest_seasons(args.seasons, fixtures_only=args.fixtures_only)
 
 
 if __name__ == "__main__":

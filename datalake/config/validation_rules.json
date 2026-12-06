@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "expected_orphan_details": [
+    {
+      "tables": ["gols", "cartoes"],
+      "source": "sofascore",
+      "season_from": 2003,
+      "season_to": 2013,
+      "reason": "Backfill historico preservado usa event_id do Sofascore, enquanto partidas historicas usam o ID do CSV. O vinculo so pode ser reconciliado com uma tabela de correspondencia confiavel."
+    }
+  ],
+  "expected_relative_club_labels": [
+    {
+      "table": "estatisticas",
+      "source": "sofascore",
+      "values": ["mandante", "visitante"],
+      "reason": "Dados Sofascore ja publicados antes da normalizacao dos nomes reais dos clubes. Novas ingestoes nao devem gerar esses valores."
+    }
+  ],
+  "expected_negative_numeric": [
+    {
+      "table": "gols",
+      "column": "minuto",
+      "source": "sofascore",
+      "values": [-1],
+      "season_from": 2003,
+      "season_to": 2006,
+      "reason": "Sentinela de minuto ausente presente no backfill historico ja publicado."
+    },
+    {
+      "table": "cartoes",
+      "column": "minuto",
+      "source": "sofascore",
+      "values": [-5, -4, -3, -1],
+      "season_from": 2003,
+      "season_to": 2026,
+      "reason": "Sentinelas de minuto ausente presentes em incidentes Sofascore ja publicados."
+    }
+  ]
+}

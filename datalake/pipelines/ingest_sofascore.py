@@ -1,42 +1,29 @@
 """
-Ingere Brasileirão 2024-2026 via API Sofascore (RapidAPI).
+Ingere o Brasileirão via Sofascore, fonte oficial deste pipeline.
 
 Uso:
     python ingest_sofascore.py --seasons 2024          # 1 temporada
     python ingest_sofascore.py --seasons 2024 2025 2026
-    python ingest_sofascore.py --fixtures-only         # só resultados (economiza cota)
+    python ingest_sofascore.py --fixtures-only         # só resultados
     python ingest_sofascore.py --seasons 2026 --round 5  # rodada específica
-
-Cota free tier: 100 req/dia
-  • fixtures-only: 1 (rounds) + 38 (partidas) = 39 req por temporada
-  • completo:      39 + 3 × 380 partidas       = ~1.179 req por temporada
 """
-import argparse, logging
-import pandas as pd
+import argparse
+import logging
 from pathlib import Path
+from time import perf_counter
+import pandas as pd
 from tqdm import tqdm
 import api_sofascore as sf
-from config import SILVER_DIR, NEW_SEASONS
+from config import SILVER_DIR, NEW_SEASONS, TEAMS_PER_SEASON
+from parquet_upsert import upsert_parquet
+from pipeline_summary import IngestionSummary
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 log = logging.getLogger(__name__)
 SILVER_DIR.mkdir(parents=True, exist_ok=True)
 
 
-# ── upsert helper ─────────────────────────────────────────────────────────────
-
-def _upsert(path: Path, new_df: pd.DataFrame, keys: list[str]) -> None:
-    if path.exists():
-        existing = pd.read_parquet(path)
-        combined = pd.concat([existing, new_df], ignore_index=True)
-    else:
-        combined = new_df
-    combined = combined.drop_duplicates(subset=keys, keep="last")
-    combined.to_parquet(path, index=False, engine="pyarrow")
-    log.info("  %-30s  total=%d  (novos=%d)", path.name, len(combined), len(new_df))
-
-
-def _drop_superseded_postponed(path: Path) -> None:
+def _drop_superseded_postponed(df: pd.DataFrame) -> pd.DataFrame:
     """Remove placeholders "postponed" de partidas remarcadas.
 
     Quando a CBF remarca uma partida adiada, o Sofascore emite um novo
@@ -46,56 +33,51 @@ def _drop_superseded_postponed(path: Path) -> None:
     (temporada, rodada, mandante, visitante) e descartamos a linha
     "postponed" quando já existe outra linha não-"postponed" pro mesmo jogo.
     """
-    df = pd.read_parquet(path)
     fixture_keys = ["temporada", "rodada", "mandante", "visitante"]
-    tem_substituto = df["status"].ne("postponed").groupby(
+    postponed = df["status"].eq("postponed").fillna(False)
+    tem_substituto = (~postponed).groupby(
         [df[k] for k in fixture_keys]
     ).transform("any")
-    stale = df["status"].eq("postponed") & tem_substituto
+    stale = postponed & tem_substituto.fillna(False)
     if stale.any():
-        log.info("  %-30s  removendo %d placeholder(s) 'postponed' já remarcado(s)", path.name, int(stale.sum()))
-        df[~stale].to_parquet(path, index=False, engine="pyarrow")
+        log.info("partidas.parquet: removendo %d placeholder(s) 'postponed' já remarcado(s)", int(stale.sum()))
+    return df.loc[~stale]
 
 
 # ── ingestão de partidas (results) ───────────────────────────────────────────
 
-def ingest_season_fixtures(season: int, only_round: int | None = None) -> list[dict]:
-    """Busca todas as rodadas e retorna lista de eventos brutos completos."""
-    if season not in sf.SEASON_IDS:
-        log.error("Temporada %d sem season_id mapeado no Sofascore", season)
-        return []
-
-    rounds = sf.get_rounds(season)
-    if only_round:
-        rounds = [r for r in rounds if r == only_round]
-
+def fetch_season_fixtures(
+    season: int, only_round: int | None, summary: IngestionSummary,
+) -> list[tuple[dict, int, int]]:
+    """Busca os eventos antes de gravar a camada Silver."""
+    rounds = [only_round] if only_round is not None else sf.get_rounds(season)
     all_events = []
-    match_rows  = []
 
     log.info("Temporada %d — %d rodadas a processar", season, len(rounds))
-    for rd in tqdm(rounds, desc=f"{season} fixtures"):
+    for rd in tqdm(rounds, desc=f"{season} fixtures", disable=None):
         events = sf.get_matches(season, rd)
-        for ev in events:
-            row = sf.parse_match(ev, season, rd)
-            match_rows.append(row)
-            all_events.append((ev, season, rd))
-
-    if match_rows:
-        df = pd.DataFrame(match_rows)
-        df["data"] = pd.to_datetime(df["data"], errors="coerce")
-        df["partida_id"]    = pd.to_numeric(df["partida_id"],    errors="coerce").astype("Int64")
-        df["gols_mandante"] = pd.to_numeric(df["gols_mandante"], errors="coerce").astype("Int64")
-        df["gols_visitante"]= pd.to_numeric(df["gols_visitante"],errors="coerce").astype("Int64")
-        partidas_path = SILVER_DIR / "partidas.parquet"
-        _upsert(partidas_path, df, keys=["partida_id"])
-        _drop_superseded_postponed(partidas_path)
-
+        if not events:
+            summary.empty_rounds.append((season, rd))
+            log.warning("Sofascore sem partidas para a temporada %d, rodada %d", season, rd)
+        summary.matches_processed += len(events)
+        all_events.extend((ev, season, rd) for ev in events)
+    if not all_events:
+        scope = f", rodada {only_round}" if only_round is not None else ""
+        raise sf.SofascoreRequestError(f"sem partidas para a temporada {season}{scope}")
     return all_events
+
+
+def _match_frame(events: list[tuple[dict, int, int]]) -> pd.DataFrame:
+    df = pd.DataFrame(sf.parse_match(ev, season, rd) for ev, season, rd in events)
+    df["data"] = pd.to_datetime(df["data"], errors="coerce")
+    for column in ("partida_id", "gols_mandante", "gols_visitante"):
+        df[column] = pd.to_numeric(df[column], errors="coerce").astype("Int64")
+    return df
 
 
 # ── detalhe por partida ───────────────────────────────────────────────────────
 
-def ingest_match_details(all_events: list[tuple]) -> None:
+def ingest_match_details(all_events: list[tuple[dict, int, int]], summary: IngestionSummary) -> None:
     stats_rows, gol_rows, cartao_rows, lineup_rows = [], [], [], []
 
     finished = [
@@ -108,19 +90,24 @@ def ingest_match_details(all_events: list[tuple]) -> None:
         done_ids = set(pd.read_parquet(stats_path, columns=["partida_id"])["partida_id"].tolist())
         before = len(finished)
         finished = [(ev, s, rd) for ev, s, rd in finished if ev["id"] not in done_ids]
-        if before - len(finished):
-            log.info("  %d partidas já com detalhes salvos — pulando", before - len(finished))
+        skipped = before - len(finished)
+        summary.details_skipped += skipped
+        if skipped:
+            log.info("  %d partidas já com detalhes salvos — pulando", skipped)
 
     log.info("Buscando detalhes de %d partidas concluídas...", len(finished))
 
-    for ev, season, rd in tqdm(finished, desc="Detalhes"):
+    for ev, season, rd in tqdm(finished, desc="Detalhes", disable=None):
+        summary.details_attempted += 1
         mid  = ev["id"]
         home = sf._norm(ev.get("homeTeam", {}).get("name", ""))
         away = sf._norm(ev.get("awayTeam", {}).get("name", ""))
 
         # estatísticas
         raw_stats = sf.get_statistics(mid)
-        for row in sf.parse_statistics(mid, raw_stats):
+        if not raw_stats:
+            summary.missing_optional_details["estatisticas"] += 1
+        for row in sf.parse_statistics(mid, raw_stats, home, away):
             row.update({"temporada": season, "rodada": rd})
             stats_rows.append(row)
 
@@ -136,44 +123,92 @@ def ingest_match_details(all_events: list[tuple]) -> None:
 
         # escalações
         lineups = sf.get_lineups(mid)
+        if not lineups:
+            summary.missing_optional_details["escalacoes"] += 1
         for row in sf.parse_lineups(mid, lineups, home, away):
             row.update({"temporada": season, "rodada": rd})
             lineup_rows.append(row)
 
-    if stats_rows:
-        _upsert(SILVER_DIR / "estatisticas.parquet",
-                pd.DataFrame(stats_rows), ["partida_id", "clube"])
-    if gol_rows:
-        _upsert(SILVER_DIR / "gols.parquet",
-                pd.DataFrame(gol_rows), ["partida_id", "atleta", "minuto"])
-    if cartao_rows:
-        _upsert(SILVER_DIR / "cartoes.parquet",
-                pd.DataFrame(cartao_rows), ["partida_id", "atleta", "minuto"])
-    if lineup_rows:
-        _upsert(SILVER_DIR / "escalacoes.parquet",
-                pd.DataFrame(lineup_rows), ["partida_id", "clube", "atleta"])
+    # Estatísticas são o marcador de conclusão. Grave-as depois dos outros
+    # detalhes para que uma falha de escrita permita repetir a coleta.
+    for table, rows, keys in (
+        ("gols", gol_rows, ["partida_id", "atleta", "minuto"]),
+        ("cartoes", cartao_rows, ["partida_id", "atleta", "minuto"]),
+        ("escalacoes", lineup_rows, ["partida_id", "clube", "atleta"]),
+        ("estatisticas", stats_rows, ["partida_id", "clube"]),
+    ):
+        if rows:
+            frame = pd.DataFrame(rows)
+            if "num_camisa" in frame:
+                frame["num_camisa"] = frame["num_camisa"].astype("string")
+            if "minuto" in frame:
+                frame["minuto"] = frame["minuto"].astype("Int64")
+            summary.record(table, upsert_parquet(SILVER_DIR / f"{table}.parquet", frame, keys))
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--seasons", nargs="+", type=int, default=NEW_SEASONS)
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Atualização incremental via Sofascore")
+    parser.add_argument("--seasons", nargs="+", type=int, choices=sf.SEASON_IDS, default=NEW_SEASONS)
     parser.add_argument("--round", type=int, default=None,
                         help="Buscar apenas esta rodada")
     parser.add_argument("--fixtures-only", action="store_true",
-                        help="Apenas resultados — economiza cota (39 req/temporada)")
-    args = parser.parse_args()
+                        help="Buscar apenas partidas e placares")
+    parser.add_argument("--report", type=Path, help="Gravar resumo da ingestão em JSON")
+    args = parser.parse_args(argv)
+    if args.round is not None:
+        for season in args.seasons:
+            last_round = 2 * (TEAMS_PER_SEASON[season] - 1)
+            if not 1 <= args.round <= last_round:
+                parser.error(f"--round deve estar entre 1 e {last_round} para {season}")
 
     log.info("=== Ingestão Sofascore iniciada ===")
+    started = perf_counter()
+    summary = IngestionSummary(args.seasons, args.round, args.fixtures_only)
+    sf.get_alias_usage(reset=True)
+    sf.get_block_counts(reset=True)
+    failure = None
 
-    for season in args.seasons:
-        events = ingest_season_fixtures(season, only_round=args.round)
-        if not args.fixtures_only:
-            ingest_match_details(events)
+    try:
+        for season in args.seasons:
+            phase = "coleta de partidas"
+            events = fetch_season_fixtures(season, args.round, summary)
+            matches = _match_frame(events)
+            if not args.fixtures_only:
+                phase = "coleta e gravação dos detalhes"
+                ingest_match_details(events, summary)
+            phase = "gravação das partidas"
+            summary.record("partidas", upsert_parquet(
+                SILVER_DIR / "partidas.parquet", matches, ["partida_id"],
+                clean=_drop_superseded_postponed,
+            ))
+    except sf.SofascoreRequestError as exc:
+        failure = str(exc)
+        log.error("Ingestão Sofascore falhou: %s", failure)
+    except Exception as exc:
+        failure = f"{phase}: {type(exc).__name__}"
+        log.error("Ingestão Sofascore falhou na temporada %d (%s)", season, failure)
 
-    log.info("=== Ingestão Sofascore concluída ===")
+    aliases = sf.get_alias_usage(reset=True)
+    if aliases:
+        total = sum(aliases.values())
+        details = ", ".join(
+            f"{source!r}->{target!r} ({count})"
+            for (source, target), count in sorted(aliases.items())
+        )
+        log.info("Aliases de clubes aplicados: total=%d; %s", total, details)
+
+    try:
+        summary.finish(
+            duration=perf_counter() - started, blocks=sf.get_block_counts(reset=True),
+            failure=failure, report_path=args.report,
+        )
+    except OSError as exc:
+        log.error("Falha ao gravar o resumo da ingestão: %s", exc)
+        return 1
+    return int(failure is not None)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

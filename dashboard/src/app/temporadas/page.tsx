@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { getData, type TemporadaMeta, type Campeao } from "@/lib/data";
+import { getData, type TemporadaMeta } from "@/lib/data";
 import { fmt } from "@/lib/utils";
 import { Trophy } from "lucide-react";
 import ClubCrest from "@/components/ClubCrest";

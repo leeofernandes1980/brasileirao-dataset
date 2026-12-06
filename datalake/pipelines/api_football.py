@@ -45,8 +45,11 @@ def _get(endpoint: str, **params) -> dict:
 
     cache = _cache_path(endpoint, **params)
     if cache.exists():
-        log.debug("Cache hit: %s", cache.name)
-        return json.loads(cache.read_text(encoding="utf-8"))
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        if not data.get("errors"):
+            log.debug("Cache hit: %s", cache.name)
+            return data
+        log.warning("Cache da API-Football contém uma resposta de erro para %s", endpoint)
 
     url = f"{API_FOOTBALL_BASE_URL}/{endpoint.lstrip('/')}"
     log.info("API GET %s  params=%s", endpoint, params)
@@ -56,6 +59,8 @@ def _get(endpoint: str, **params) -> dict:
     resp.raise_for_status()
 
     data = resp.json()
+    if data.get("errors"):
+        raise RuntimeError(f"API-Football retornou um erro para {endpoint} (HTTP {resp.status_code})")
     cache.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return data
 

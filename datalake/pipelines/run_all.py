@@ -1,16 +1,18 @@
 """
-Pipeline orchestrator — runs all steps in order to build the data lake from scratch.
+Rebuilds historical data from scratch, optionally with the legacy API-Football.
+Production updates use ingest_sofascore.py and preserve the existing Silver layer.
 
 Steps:
   1. ingest_bronze   — copy source CSVs and JSONs to bronze/
   2. transform_silver — convert to Parquet, standardise schema
   3. ingest_2024_2026 — fetch 2024-2026 from API-Football (requires API key)
   4. build_gold       — compute analytics tables
+  5. validate_data    — validate Silver and Gold
 
 Usage:
-    python run_all.py                   # full run (all 4 steps)
-    python run_all.py --skip-api        # steps 1-2 + 4 (no API calls)
-    python run_all.py --only-gold       # only rebuild gold tables
+    python run_all.py                   # full rebuild, with API-Football if configured
+    python run_all.py --skip-api        # historical CSV only
+    python run_all.py --only-gold       # rebuild and validate Gold
 """
 import argparse
 import logging
@@ -18,7 +20,8 @@ import sys
 import ingest_bronze
 import transform_silver
 import build_gold
-from config import API_FOOTBALL_KEY
+import validate_data
+from config import API_FOOTBALL_KEY, NEW_SEASONS
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,7 +53,10 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.only_gold:
-        run_step("build_gold", build_gold.main)
+        if not run_step("build_gold", build_gold.main):
+            sys.exit(1)
+        if not run_step("validate_data", validate_data.validate_or_raise):
+            sys.exit(1)
         return
 
     # Step 1 — Bronze
@@ -71,20 +77,20 @@ def main() -> None:
             )
         else:
             import ingest_2024_2026
-            fixtures_only = args.fixtures_only
-
-            def _api_step():
-                raw = ingest_2024_2026.ingest_partidas(None)     # uses NEW_SEASONS from config
-                ingest_2024_2026.ingest_standings(None)
-                if not fixtures_only:
-                    ingest_2024_2026.ingest_fixture_details(raw)
-
-            run_step("ingest_2024_2026", _api_step)
+            if not run_step("ingest_2024_2026", lambda: ingest_2024_2026.ingest_seasons(
+                NEW_SEASONS, fixtures_only=args.fixtures_only,
+            )):
+                sys.exit(1)
     else:
         log.info("Pulando ingestão 2024-2026 (--skip-api)")
 
     # Step 4 — Gold
-    run_step("build_gold", build_gold.main)
+    if not run_step("build_gold", build_gold.main):
+        sys.exit(1)
+
+    # Step 5 — read-only validation of the artifacts just produced
+    if not run_step("validate_data", validate_data.validate_or_raise):
+        sys.exit(1)
 
     log.info("Pipeline completo finalizado.")
 

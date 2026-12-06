@@ -1,5 +1,5 @@
 """
-Incremental updater for the current season (2026).
+Legacy API-Football incremental updater. Production uses ingest_sofascore.py.
 
 Run this script periodically (weekly or after each round) to pull the latest
 results without re-fetching historical data.
@@ -11,14 +11,12 @@ Usage:
 """
 import argparse
 import logging
-import subprocess
-import sys
-from pathlib import Path
 import api_football as af
 import pandas as pd
 from config import SILVER_DIR, CURRENT_SEASON
 import ingest_2024_2026 as ing
 import build_gold
+from parquet_upsert import upsert_parquet
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 log = logging.getLogger(__name__)
@@ -48,8 +46,7 @@ def update_season(season: int, fixtures_only: bool = False) -> None:
 
     raw = af.get_fixtures(season)
     if not raw:
-        log.warning("Sem fixtures retornados pela API para %d", season)
-        return
+        raise RuntimeError(f"API-Football não retornou partidas para {season}")
 
     # Filter to new or changed fixtures only
     new_raw = [
@@ -70,14 +67,14 @@ def update_season(season: int, fixtures_only: bool = False) -> None:
         r["fonte"]     = "api_football"
         r["partida_id"] = r.pop("fixture_id")
 
-    ing._upsert_parquet(SILVER_DIR / "partidas.parquet", pd.DataFrame(rows), ["partida_id"])
+    upsert_parquet(SILVER_DIR / "partidas.parquet", pd.DataFrame(rows), ["partida_id"])
 
     # Update standings
     standings_raw = af.get_standings(season)
     if standings_raw:
         df_st = pd.DataFrame(af.parse_standings(season, standings_raw))
         df_st["fonte"] = "api_football"
-        ing._upsert_parquet(SILVER_DIR / "classificacao.parquet", df_st, ["temporada", "clube"])
+        upsert_parquet(SILVER_DIR / "classificacao.parquet", df_st, ["temporada", "clube"])
 
     if not fixtures_only:
         ing.ingest_fixture_details({season: new_raw})
@@ -96,7 +93,7 @@ def _round_of(fixture: dict) -> int | None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Atualização incremental do Brasileirão")
+    parser = argparse.ArgumentParser(description="Atualização incremental legada via API-Football")
     parser.add_argument("--season", type=int, default=CURRENT_SEASON)
     parser.add_argument("--fixtures-only", action="store_true")
     parser.add_argument("--rebuild-gold", action="store_true",

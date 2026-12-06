@@ -30,6 +30,22 @@ function StrengthStars({ str }: { str: StrengthResult }) {
   );
 }
 
+function ClubSelect({ clubes, value, onChange, placeholder }: {
+  clubes: string[];
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+}) {
+  return (
+    <select value={value} onChange={e => onChange(e.target.value)}
+      className="w-full rounded-lg px-3 py-2 text-sm font-medium focus:outline-none"
+      style={{ background:"var(--bg-hover)", border:"1px solid var(--border)", color:value?"var(--fg)":"var(--muted)" }}>
+      <option value="">{placeholder}</option>
+      {clubes.map(c => <option key={c} value={c}>{c}</option>)}
+    </select>
+  );
+}
+
 /* ── page ─────────────────────────────────────────────────── */
 export default function Confrontos() {
   const params = useSearchParams();
@@ -80,15 +96,6 @@ export default function Confrontos() {
   const color1 = time1 ? getClubColor(time1) : "var(--accent)";
   const color2 = time2 ? getClubColor(time2) : "var(--muted)";
 
-  const Select = ({ value, onChange, placeholder }: { value:string; onChange:(v:string)=>void; placeholder:string }) => (
-    <select value={value} onChange={e => onChange(e.target.value)}
-      className="w-full rounded-lg px-3 py-2 text-sm font-medium focus:outline-none"
-      style={{ background:"var(--bg-hover)", border:"1px solid var(--border)", color:value?"var(--fg)":"var(--muted)" }}>
-      <option value="">{placeholder}</option>
-      {clubes.map(c => <option key={c} value={c}>{c}</option>)}
-    </select>
-  );
-
   if (loading) return (
     <div className="flex items-center justify-center py-32 text-sm" style={{ color:"var(--muted)" }}>Carregando...</div>
   );
@@ -100,9 +107,9 @@ export default function Confrontos() {
       {/* selectors + filtros */}
       <div className="card rounded-b-none border-b-0">
         <div className="grid grid-cols-3 gap-4 items-center mb-4">
-          <Select value={time1} onChange={v => { setTime1(v); setMando("todos"); }} placeholder="Selecionar Time 1" />
+          <ClubSelect clubes={clubes} value={time1} onChange={v => { setTime1(v); setMando("todos"); }} placeholder="Selecionar Time 1" />
           <div className="text-center text-xl font-black" style={{ color:"var(--muted)" }}>VS</div>
-          <Select value={time2} onChange={v => { setTime2(v); setMando("todos"); }} placeholder="Selecionar Time 2" />
+          <ClubSelect clubes={clubes} value={time2} onChange={v => { setTime2(v); setMando("todos"); }} placeholder="Selecionar Time 2" />
         </div>
 
         {hasMatch && (

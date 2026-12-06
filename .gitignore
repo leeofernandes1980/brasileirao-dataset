@@ -17,6 +17,7 @@ datalake/.env
 # Logs de ingestão (gerados automaticamente)
 ingest_historico_log.txt
 ingest_detailed.log
+datalake/reports/*.json
 
 # Node / Next.js (dashboard)
 dashboard/node_modules/

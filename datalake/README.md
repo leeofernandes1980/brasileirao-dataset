@@ -37,15 +37,84 @@ datalake/
 pip install -r requirements.txt
 ```
 
-## Fonte de dados 2024-2026: Sofascore (gratuita)
+## Atualização incremental via Sofascore
 
-`ingest_sofascore.py` busca partidas, gols, cartões, estatísticas e escalações direto da **API pública do Sofascore** (`api.sofascore.com`) — sem chave, sem cota, sem custo. É o pipeline usado pelo `atualizar_rodada.bat` (raiz do projeto) e pela GitHub Action de atualização automática — veja o [README raiz](../README.md#atualização-de-rodada-temporada-2026-em-andamento) para os comandos completos (`--seasons`, `--round`, disparo via `gh workflow run`, etc).
+`ingest_sofascore.py` é o fluxo em produção para partidas, gols, cartões,
+estatísticas e escalações. Ele usa a API pública do Sofascore e é chamado
+pelo `atualizar_rodada.bat` e pela GitHub Action.
 
-Reexecuções são incrementais: partidas cujos detalhes já estão salvos em `silver/estatisticas.parquet` não são buscadas de novo, e uma rodada só é lida do cache local se todos os seus jogos já estiverem `finished`.
+```bash
+python pipelines/ingest_sofascore.py --seasons 2026 --round 19
+python pipelines/ingest_sofascore.py --seasons 2026 --round 19 --fixtures-only
+```
+
+O cache de rodadas é reaproveitado quando todos os jogos estão finalizados.
+O arquivo `silver/estatisticas.parquet` indica quais partidas já tiveram
+os detalhes coletados. Durante a atualização completa, o calendário da
+temporada é gravado após a coleta dos detalhes solicitados.
+
+Um HTTP 403 ou 429 aparece no log e dispara uma nova tentativa. Se o bloqueio
+persistir, a ingestão retorna código `1`. O fallback opcional SportAPI
+precisa estar habilitado por `SOFASCORE_RAPIDAPI_FALLBACK=1` e ter a
+credencial configurada. Ele também cobre falhas de conexão com a API pública,
+somente para calendário e placares, e a
+recuperação bem-sucedida aparece como aviso. Um HTTP 404 inicial em um
+endpoint de detalhes é tratado como ausência de dados.
+
+### Resumo da atualização
+
+Em uma atualização local, acrescente `--report` para guardar as métricas
+da ingestão em JSON:
+
+```bash
+python pipelines/ingest_sofascore.py --seasons 2026 --round 19 --report reports/ingestao.json
+```
+
+O relatório separa linhas recebidas, novas, alteradas, iguais e removidas
+por tabela. A contagem usa as chaves de cada tabela. Uma reexecução com o
+mesmo conteúdo preserva o Parquet existente. O relatório também registra
+as partidas processadas, o reaproveitamento de detalhes, bloqueios 403/429
+e a duração. Recuperações após bloqueio e detalhes opcionais ausentes
+aparecem como avisos.
+
+No GitHub Actions, o resumo da execução reúne as contagens da ingestão,
+as inconsistências da validação e os tempos de Gold, exportação e
+atualização. Os logs de cada etapa mostram os detalhes das falhas.
 
 ## Uso
 
-### Pipeline completo (primeira execução)
+### Testes locais
+
+Na raiz do repositório, com as dependências de `datalake/requirements.txt`
+instaladas, execute:
+
+```bash
+python -m unittest discover -s datalake/tests -v
+```
+
+A suíte usa arquivos fictícios temporários para validar as transformações,
+as regras de classificação e a exportação do dashboard. Os testes de
+ingestão simulam as respostas HTTP.
+
+### Validação de dados
+
+Execute a validação antes de reconstruir/publicar artefatos:
+
+```bash
+python pipelines/validate_data.py --report reports/validation-report.json
+```
+
+O validador não altera Silver, Gold ou os dados de origem. Ele retorna código
+`1` para erros bloqueantes e `0` quando há somente avisos conhecidos. Os avisos
+continuam detalhados no JSON. Para fazer qualquer aviso falhar, acrescente
+`--strict-warnings`.
+
+- `config/club_aliases.json`: nomes canônicos e aliases exatos, versionados;
+- `config/validation_rules.json`: somente exceções legadas esperadas, com a
+  razão de cada uma;
+- nomes desconhecidos não recebem correção aproximada nem silenciosa.
+
+### Reconstrução histórica
 
 ```bash
 cd pipelines
@@ -53,6 +122,9 @@ cd pipelines
 # Sem API (apenas dados históricos 2003-2023)
 python run_all.py --skip-api
 ```
+
+Esse comando recria Silver a partir dos CSVs Bronze. Execute em uma cópia
+separada para preservar partidas recentes e o backfill já incorporado.
 
 ### Pipeline legado via RapidAPI (opcional)
 

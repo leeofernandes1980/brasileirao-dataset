@@ -13,7 +13,9 @@ Tables produced:
 import logging
 import duckdb
 from pathlib import Path
+from time import perf_counter
 from config import SILVER_DIR, GOLD_DIR, AJUSTES_PONTOS, zonas_temporada
+from pipeline_summary import STATUS_LABELS, append_job_summary
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 log = logging.getLogger(__name__)
@@ -262,8 +264,16 @@ def build_rebaixamento_acesso(con: duckdb.DuckDBPyConnection) -> None:
         z = zonas_temporada(t)
         sula_de, sula_ate = z["sula"] if z["sula"] else ("NULL", "NULL")
         zonas_rows.append(f"({t}, {z['libertadores'][1]}, {sula_de}, {sula_ate}, {z['rebaixados']})")
-    zonas_sql = (f"(SELECT * FROM (VALUES {', '.join(zonas_rows)}) "
-                 "AS z(temporada, lib_ate, sula_de, sula_ate, rebaixados))")
+    if zonas_rows:
+        zonas_sql = (f"(SELECT * FROM (VALUES {', '.join(zonas_rows)}) "
+                     "AS z(temporada, lib_ate, sula_de, sula_ate, rebaixados))")
+    else:
+        zonas_sql = """(
+            SELECT NULL::INTEGER AS temporada, NULL::INTEGER AS lib_ate,
+                   NULL::INTEGER AS sula_de, NULL::INTEGER AS sula_ate,
+                   NULL::INTEGER AS rebaixados
+            WHERE FALSE
+        )"""
     # Só rotula Campeão/Libertadores/Rebaixado em temporadas encerradas
     # (todas as partidas com placar). Em temporada em andamento a posição
     # é provisória — rotular o líder como "Campeão" seria falso.
@@ -311,25 +321,27 @@ def build_rebaixamento_acesso(con: duckdb.DuckDBPyConnection) -> None:
 
 def main() -> None:
     log.info("=== Construindo camada Gold ===")
+    started = perf_counter()
+    status = "failure"
+    try:
+        required = ["partidas", "gols", "cartoes"]
+        missing = [t for t in required if not (SILVER_DIR / f"{t}.parquet").exists()]
+        if missing:
+            log.error("Parquet silver ausentes: %s — execute transform_silver.py primeiro", missing)
+            raise SystemExit(1)
 
-    # Validate silver files exist
-    required = ["partidas", "gols", "cartoes"]
-    missing = [t for t in required if not (SILVER_DIR / f"{t}.parquet").exists()]
-    if missing:
-        log.error("Parquet silver ausentes: %s — execute transform_silver.py primeiro", missing)
-        raise SystemExit(1)
-
-    con = duckdb.connect()
-
-    build_campeonato_historico(con)
-    build_artilharia_historica(con)
-    build_desempenho_clubes(con)
-    build_fair_play(con)
-    build_classificacao_historica(con)
-    build_rebaixamento_acesso(con)
-
-    con.close()
-    log.info("=== Camada Gold concluída ===")
+        with duckdb.connect() as con:
+            build_campeonato_historico(con)
+            build_artilharia_historica(con)
+            build_desempenho_clubes(con)
+            build_fair_play(con)
+            build_classificacao_historica(con)
+            build_rebaixamento_acesso(con)
+        status = "success"
+    finally:
+        duration = perf_counter() - started
+        log.info("GOLD_RESUMO status=%s duracao_s=%.3f", status, duration)
+        append_job_summary(f"### Geração Gold\n\n**{STATUS_LABELS[status]}** em {duration:.3f} s.\n")
 
 
 if __name__ == "__main__":
