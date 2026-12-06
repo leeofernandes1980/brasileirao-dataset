@@ -1,5 +1,5 @@
 # Brasileirao Data Lake — Catálogo de Dados
-# Atualizado: 2026-06-06
+# Atualizado: 2026-12-02
 
 datalake:
   cobertura: "2003–2026"
@@ -13,7 +13,7 @@ layers:
     paths:
       - bronze/csv/       # CSVs originais do dataset 2003-2023
       - bronze/json/      # JSONs originais por temporada
-      - bronze/api_cache/ # Respostas brutas da API-Football (2024-2026)
+      - bronze/api_cache/ # Respostas brutas das APIs (cache local, não versionado)
 
   silver:
     descricao: "Dados limpos, esquema padronizado, campo temporada derivado"
@@ -41,7 +41,7 @@ layers:
           estado_mandante:   {tipo: string, descricao: "UF do clube mandante"}
           estado_visitante:  {tipo: string, descricao: "UF do clube visitante"}
           status:            {tipo: string, descricao: "Status da partida (FT, NS, PST…) — apenas dados API"}
-          fonte:             {tipo: string, descricao: "historico_csv | api_football"}
+          fonte:             {tipo: string, descricao: "historico_csv | sofascore | api_football (legado)"}
 
       estatisticas:
         arquivo: silver/estatisticas.parquet
@@ -154,13 +154,23 @@ layers:
         arquivo: gold/rebaixamento_acesso.parquet
         descricao: "Situação final de cada clube: Campeão / Libertadores / Sul-Americana / Rebaixado"
 
+validacao:
+  comando: "python pipelines/validate_data.py --report reports/validation-report.json"
+  aliases_clubes: config/club_aliases.json
+  excecoes_esperadas: config/validation_rules.json
+  politica: "Erros retornam código 1; avisos são registrados sem alterar os dados"
+
 fontes:
   historico:
     origem: "Dataset Brasileirao Série A 2003-2023 (Adão Duque — adaoduquesn@gmail.com)"
     periodo: "2003–2023"
     qualidade: "Dados esparsas em 2003-2011 (estatísticas ausentes)"
-  api_football:
-    origem: "API-Football via RapidAPI (api-football-v1.p.rapidapi.com)"
+  sofascore:
+    origem: "API pública do Sofascore (fonte atual)"
     periodo: "2024–2026 (em andamento)"
+    unique_tournament_id: 325
+  api_football:
+    origem: "API-Football via RapidAPI (alternativa legada)"
+    periodo: "2024–2026"
     documentacao: "https://www.api-football.com/documentation-v3"
     league_id: 71
