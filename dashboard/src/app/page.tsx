@@ -43,7 +43,6 @@ export default function Home() {
     </div>
   );
 
-  const totalPartidas  = metas.reduce((s, m) => s + m.total_partidas, 0);
   const totalDisputadas = metas.reduce((s, m) => s + (m.partidas_disputadas || m.total_partidas), 0);
   const totalGols      = metas.reduce((s, m) => s + (m.total_gols || 0), 0);
   const totalTemps     = metas.length;
@@ -122,7 +121,7 @@ export default function Home() {
             <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
             <XAxis dataKey="ano" tick={{ fontSize: 11, fill: "var(--muted)" }} axisLine={false} tickLine={false} />
             <YAxis domain={[1.5, 3.5]} tick={{ fontSize: 11, fill: "var(--muted)" }} axisLine={false} tickLine={false} />
-            <Tooltip {...tooltipStyle} formatter={(v: any) => [v, "Gols/jogo"]} />
+            <Tooltip {...tooltipStyle} formatter={v => [v, "Gols/jogo"]} />
             <Line type="monotone" dataKey="media" stroke="var(--green)" strokeWidth={2}
               dot={{ r: 3, fill: "var(--green)", strokeWidth: 0 }} />
           </LineChart>

@@ -169,8 +169,8 @@ export default function RodadaPage() {
     getData.partidas().then(setPartidas).finally(() => setLoading(false));
   }, []);
 
-  const { rodada, jogos, jogosComProb, maxYear } = useMemo(() => {
-    if (!partidas.length) return { rodada: 0, jogos: [], jogosComProb: [], maxYear: 2026 };
+  const { rodada, jogos, jogosComProb } = useMemo(() => {
+    if (!partidas.length) return { rodada: 0, jogos: [], jogosComProb: [] };
 
     const maxYear = partidas.reduce((m, p) => Math.max(m, p.temporada), 2003);
     const partidas2026 = partidas.filter(p => p.temporada === 2026);
@@ -191,7 +191,7 @@ export default function RodadaPage() {
         .map(([r]) => r)
     );
 
-    if (!isFinite(proxRodada)) return { rodada: 0, jogos: [], jogosComProb: [], maxYear };
+    if (!isFinite(proxRodada)) return { rodada: 0, jogos: [], jogosComProb: [] };
 
     const jogos = partidas2026
       .filter(p => p.rodada === proxRodada)
@@ -214,7 +214,7 @@ export default function RodadaPage() {
       return { jogo, prob, str1, str2, form1, form2, h2hTotal: confrontos.length };
     });
 
-    return { rodada: proxRodada, jogos, jogosComProb, maxYear };
+    return { rodada: proxRodada, jogos, jogosComProb };
   }, [partidas]);
 
   if (loading) return (
